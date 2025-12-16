@@ -1,0 +1,390 @@
+import * as THREE from "three";
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ===================== 全局配置（可调节） =====================
+let MODEL_SCALE = 8; // 初始模型缩放
+let SPHERE_RADIUS_RATIO = 0.05; // 骨骼球半径比例
+let TUBE_RADIUS_RATIO = 0.01; // 管道线半径比例
+
+// ===================== 核心变量 =====================
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xf5f5f5);
+
+let camera, renderer, controls;
+let mixer, currentAnimAction = null;
+let boneMarkers = []; // 骨骼标记（球+线）
+let catModel = null; // 模型根节点
+
+// ===================== 初始化场景 =====================
+function initScene() {
+  // 1. 相机（固定初始位置，不再动态修改）
+  camera = new THREE.PerspectiveCamera(
+    45, 
+    window.innerWidth / window.innerHeight, 
+    0.01, 
+    1000  
+  );
+  camera.position.set(0, 6, 12); // 固定初始相机位置
+  camera.lookAt(0, 2, 0); // 固定初始朝向
+
+  // 2. 渲染器
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(window.devicePixelRatio);
+  document.body.appendChild(renderer.domElement);
+
+  // 3. 控制器（固定初始聚焦，不再动态修改）
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.05;
+  controls.target.set(0, 2, 0); // 固定初始聚焦点
+  controls.saveState(); // 保存初始状态（可选）
+
+  // 4. 光照
+  const ambientLight = new THREE.AmbientLight(0xffffff, 2);
+  scene.add(ambientLight);
+  const directionalLight = new THREE.DirectionalLight(0xffffff, 1.5);
+  directionalLight.position.set(15, 20, 15);
+  scene.add(directionalLight);
+
+  // 5. 辅助工具
+  scene.add(new THREE.GridHelper(40, 40));
+  scene.add(new THREE.AxesHelper(10));
+}
+
+// ===================== 创建调节面板 =====================
+function createControlPanel() {
+  // 面板容器
+  const panel = document.createElement('div');
+  panel.style.cssText = `
+    position: fixed;
+    top: 20px;
+    right: 20px;
+    padding: 20px;
+    background: rgba(255,255,255,0.95);
+    border-radius: 8px;
+    box-shadow: 0 2px 15px rgba(0,0,0,0.1);
+    z-index: 100;
+    width: 300px;
+    font-family: Arial, sans-serif;
+  `;
+
+  // 标题
+  const title = document.createElement('h3');
+  title.style.margin = '0 0 15px 0';
+  title.style.fontSize = '16px';
+  title.textContent = '模型参数调节';
+  panel.appendChild(title);
+
+  // 1. 模型整体缩放调节（核心修改：移除相机/控制器重置）
+  const scaleGroup = createSliderGroup(
+    '模型整体大小', 
+    MODEL_SCALE, 
+    1, 
+    20, 
+    0.5, 
+    (value) => {
+      MODEL_SCALE = value;
+      if (catModel) {
+        catModel.scale.set(MODEL_SCALE, MODEL_SCALE, MODEL_SCALE);
+      }
+      updateBoneMarkersSize(); // 仅更新骨骼标记大小，不修改视角
+    }
+  );
+  panel.appendChild(scaleGroup);
+
+  // 2. 骨骼球大小调节
+  const sphereGroup = createSliderGroup(
+    '骨骼球半径', 
+    SPHERE_RADIUS_RATIO * 100, 
+    1, 
+    10, 
+    0.1, 
+    (value) => {
+      SPHERE_RADIUS_RATIO = value / 100;
+      updateBoneMarkersSize();
+    }
+  );
+  panel.appendChild(sphereGroup);
+
+  // 3. 连接线粗细调节
+  const tubeGroup = createSliderGroup(
+    '连接线粗细', 
+    TUBE_RADIUS_RATIO * 100, 
+    0.5, 
+    5, 
+    0.1, 
+    (value) => {
+      TUBE_RADIUS_RATIO = value / 100;
+      updateBoneMarkersSize();
+    }
+  );
+  panel.appendChild(tubeGroup);
+
+  // 动画列表面板（保留原有）
+  const animPanel = document.createElement('div');
+  animPanel.style.cssText = `
+    position: fixed; top:20px; left:20px; padding:15px;
+    background: rgba(255,255,255,0.9); border-radius:8px; z-index:100;
+  `;
+  animPanel.innerHTML = `
+    <h3>动画列表（数字键切换）</h3>
+    <ul id="animationList" style="margin:0; padding-left:20px;">模型加载中...</ul>
+    <p style="font-size:14px; color:#666;">鼠标：左键旋转 | 滚轮缩放 | 右键平移</p>
+  `;
+
+  document.body.appendChild(panel);
+  document.body.appendChild(animPanel);
+}
+
+// ===================== 创建滑块组件 =====================
+function createSliderGroup(labelText, initialValue, min, max, step, onChange) {
+  const group = document.createElement('div');
+  group.style.marginBottom = '15px';
+
+  // 标签+数值显示
+  const label = document.createElement('div');
+  label.style.display = 'flex';
+  label.style.justifyContent = 'space-between';
+  label.style.marginBottom = '5px';
+  label.style.fontSize = '14px';
+  
+  const labelName = document.createElement('span');
+  labelName.textContent = labelText;
+  
+  const valueDisplay = document.createElement('span');
+  valueDisplay.textContent = initialValue.toFixed(1);
+  valueDisplay.id = `value-${labelText}`;
+  
+  label.appendChild(labelName);
+  label.appendChild(valueDisplay);
+
+  // 滑块
+  const slider = document.createElement('input');
+  slider.type = 'range';
+  slider.min = min;
+  slider.max = max;
+  slider.step = step;
+  slider.value = initialValue;
+  slider.style.width = '100%';
+  
+  slider.addEventListener('input', (e) => {
+    const value = parseFloat(e.target.value);
+    valueDisplay.textContent = value.toFixed(1);
+    onChange(value);
+  });
+
+  group.appendChild(label);
+  group.appendChild(slider);
+  return group;
+}
+
+// ===================== 更新骨骼标记大小 =====================
+function updateBoneMarkersSize() {
+  boneMarkers.forEach((marker) => {
+    if (marker.userData.bone) {
+      // 更新球形标记
+      if (marker.isMesh && !marker.userData.parentBone) {
+        const newRadius = SPHERE_RADIUS_RATIO * MODEL_SCALE;
+        marker.geometry.dispose();
+        marker.geometry = new THREE.SphereGeometry(newRadius, 8, 8);
+      }
+      // 更新管道线
+      if (marker.isMesh && marker.userData.parentBone) {
+        const bone = marker.userData.bone;
+        const parentBone = marker.userData.parentBone;
+        const bonePos = bone.getWorldPosition(new THREE.Vector3());
+        const parentPos = parentBone.getWorldPosition(new THREE.Vector3());
+        
+        const newRadius = TUBE_RADIUS_RATIO * MODEL_SCALE;
+        const curve = new THREE.LineCurve3(parentPos, bonePos);
+        
+        marker.geometry.dispose();
+        marker.geometry = new THREE.TubeGeometry(
+          curve,
+          5,
+          newRadius,
+          8,
+          false
+        );
+      }
+    }
+  });
+}
+
+// ===================== 加载模型 =====================
+function loadModel() {
+  const loader = new GLTFLoader();
+  loader.load(
+    '/models/Cat_Skeleton.glb',
+    (gltf) => {
+      console.log('✅ 模型加载成功！动画数：', gltf.animations.length);
+      catModel = gltf.scene;
+
+      // 修复几何数据错误
+      catModel.traverse((node) => {
+        if (node.geometry) {
+          try {
+            node.geometry.computeBoundingSphere();
+          } catch (e) {
+            node.geometry = new THREE.SphereGeometry(0.01);
+            console.warn('修复几何数据错误：', node.name);
+          }
+        }
+      });
+
+      // 隐藏Mesh
+      catModel.traverse((node) => {
+        if (node.isMesh) node.visible = false;
+      });
+
+      // 初始缩放
+      catModel.scale.set(MODEL_SCALE, MODEL_SCALE, MODEL_SCALE);
+
+      // 创建骨骼标记
+      createBoneMarkers(catModel);
+
+      // 更新动画列表
+      const animList = document.getElementById('animationList');
+      animList.innerHTML = '';
+      gltf.animations.forEach((anim, index) => {
+        const listItem = document.createElement('li');
+        listItem.innerHTML = `
+          ${index === 0 ? '▶️ ' : ''}数字键 ${index + 1}：${anim.name || `动画${index + 1}`}
+          ${index === 0 ? '（当前播放）' : ''}
+        `;
+        animList.appendChild(listItem);
+      });
+
+      // 初始化动画
+      if (gltf.animations.length > 0) {
+        mixer = new THREE.AnimationMixer(catModel);
+        currentAnimAction = mixer.clipAction(gltf.animations[0]);
+        currentAnimAction.play();
+        initNumberKeySwitch(gltf.animations);
+      }
+
+      scene.add(catModel);
+    },
+    (xhr) => console.log(`加载进度：${Math.round(xhr.loaded/xhr.total*100)}%`),
+    (error) => console.error('❌ 模型加载失败：', error)
+  );
+}
+
+// ===================== 创建骨骼标记 =====================
+function createBoneMarkers(model) {
+  boneMarkers = []; // 清空旧标记
+  model.traverse((node) => {
+    if (node.isBone) {
+      // 球形标记
+      const sphereRadius = SPHERE_RADIUS_RATIO * MODEL_SCALE;
+      const sphereGeo = new THREE.SphereGeometry(sphereRadius, 8, 8);
+      const sphereMat = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+      const boneSphere = new THREE.Mesh(sphereGeo, sphereMat);
+      boneSphere.userData.bone = node;
+      scene.add(boneSphere);
+      boneMarkers.push(boneSphere);
+
+      // 管道线
+      if (node.parent && node.parent.isBone) {
+        const tubeRadius = TUBE_RADIUS_RATIO * MODEL_SCALE;
+        const curve = new THREE.LineCurve3(
+          new THREE.Vector3(), 
+          new THREE.Vector3()
+        );
+        const tubeGeo = new THREE.TubeGeometry(
+          curve,
+          5,
+          tubeRadius,
+          8,
+          false
+        );
+        const tubeMat = new THREE.MeshBasicMaterial({ 
+          color: 0xffff00,
+          transparent: true,
+          opacity: 0.9 
+        });
+        const boneLine = new THREE.Mesh(tubeGeo, tubeMat);
+        boneLine.userData.bone = node;
+        boneLine.userData.parentBone = node.parent;
+        scene.add(boneLine);
+        boneMarkers.push(boneLine);
+      }
+    }
+  });
+}
+
+// ===================== 动画切换 =====================
+function initNumberKeySwitch(animations) {
+  window.addEventListener('keydown', (e) => {
+    if (e.keyCode >= 49 && e.keyCode <= 57) {
+      const animIndex = e.keyCode - 49;
+      if (animIndex < animations.length) {
+        if (currentAnimAction) currentAnimAction.stop();
+        currentAnimAction = mixer.clipAction(animations[animIndex]);
+        currentAnimAction.play();
+        
+        const listItems = document.getElementById('animationList').querySelectorAll('li');
+        listItems.forEach((item, idx) => {
+          item.innerHTML = idx === animIndex 
+            ? `▶️ 数字键 ${idx + 1}：${animations[idx].name}（当前播放）`
+            : `数字键 ${idx + 1}：${animations[idx].name}`;
+        });
+      }
+    }
+  });
+}
+
+// ===================== 动画循环 =====================
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+
+  // 更新骨骼标记位置
+  boneMarkers.forEach((marker) => {
+    if (marker.userData.bone) {
+      // 球形标记位置
+      if (marker.isMesh && !marker.userData.parentBone) {
+        marker.userData.bone.getWorldPosition(marker.position);
+      }
+      // 管道线位置
+      if (marker.isMesh && marker.userData.parentBone) {
+        const bone = marker.userData.bone;
+        const parentBone = marker.userData.parentBone;
+        const bonePos = bone.getWorldPosition(new THREE.Vector3());
+        const parentPos = parentBone.getWorldPosition(new THREE.Vector3());
+        
+        const curve = new THREE.LineCurve3(parentPos, bonePos);
+        marker.geometry.dispose();
+        marker.geometry = new THREE.TubeGeometry(
+          curve,
+          5,
+          TUBE_RADIUS_RATIO * MODEL_SCALE,
+          8,
+          false
+        );
+        
+        marker.position.set(0, 0, 0);
+        marker.quaternion.set(0, 0, 0, 1);
+        marker.scale.set(1, 1, 1);
+      }
+    }
+  });
+
+  if (mixer) mixer.update(0.01);
+  renderer.render(scene, camera);
+}
+
+// ===================== 窗口适配 =====================
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ===================== 初始化 =====================
+initScene();
+createControlPanel();
+loadModel();
+animate();

@@ -1,0 +1,669 @@
+import * as THREE from "three";
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ===================== 【全局配置区】所有可修改的变量都集中在这里 =====================
+// 1. 模型路径配置
+const MODEL_PATH = '/models/Cat.glb'; // 模型文件路径
+
+// 2. 显示状态初始配置
+const INIT_SHOW_MESH = true; // 是否默认显示Mesh（无Mesh时自动失效）
+const INIT_SHOW_SKELETON = true; // 是否默认显示骨骼
+
+// 3. 缩放与骨骼参数初始配置
+const INIT_SCALE_MULTIPLIER = 1; // 初始模型缩放乘数（1=原始大小）
+const INIT_SPHERE_RADIUS = 0.02; // 骨骼球基础半径（固定值，不随缩放比例变）
+const INIT_TUBE_RADIUS = 0.005; // 连接线基础粗细（固定值，不随缩放比例变）
+const INIT_SPHERE_MULTIPLIER = 1; // 骨骼球初始调节倍数（默认1倍）
+const INIT_TUBE_MULTIPLIER = 1; // 连接线初始调节倍数（默认1倍）
+
+// 4. 滑块范围配置
+const SCALE_SLIDER_RANGE = { min: 50, max: 300, step: 5 }; // 模型缩放滑块（0.5-3倍）
+const SPHERE_SLIDER_RANGE = { min: 0.5, max: 2, step: 0.01 }; // 骨骼球滑块（倍数）
+const TUBE_SLIDER_RANGE = { min: 0.25, max: 2, step: 0.01 }; // 连接线滑块（倍数）
+
+// 5. 场景基础配置
+const CAMERA_POSITION = { x: 0, y: 1, z: 5 }; // 相机初始位置
+const CAMERA_LOOK_AT = { x: 0, y: 0.5, z: 0 }; // 相机聚焦点
+const CONTROLS_TARGET = { x: 0, y: 0.5, z: 0 }; // 控制器聚焦点
+const BACKGROUND_COLOR = 0xf5f5f5; // 场景背景色
+const GRID_SIZE = 10; // 网格辅助线大小
+const AXES_SIZE = 2; // 坐标轴辅助线大小
+const DEFAULT_BASE_SCALE = 3; // 纯骨骼模型默认基础缩放
+
+// 6. 光照配置
+const AMBIENT_LIGHT_INTENSITY = 1.2; // 环境光强度
+const DIRECTIONAL_LIGHT_POSITION = { x: 5, y: 10, z: 7.5 }; // 方向光位置
+const DIRECTIONAL_LIGHT_INTENSITY = 0.8; // 方向光强度
+
+// ===================== 【状态变量】基于初始配置的运行时变量 =====================
+let SHOW_MESH = INIT_SHOW_MESH;
+let SHOW_SKELETON = INIT_SHOW_SKELETON;
+let SCALE_MULTIPLIER = INIT_SCALE_MULTIPLIER;
+let SPHERE_SIZE_MULTIPLIER = INIT_SPHERE_MULTIPLIER; // 骨骼球大小倍数
+let TUBE_SIZE_MULTIPLIER = INIT_TUBE_MULTIPLIER; // 连接线大小倍数
+let BASE_SCALE = 1; // 模型基础缩放（加载时计算，固定）
+let hasMesh = false; // 标记模型是否包含Mesh
+
+// ===================== 【核心场景变量】无需修改 =====================
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(BACKGROUND_COLOR);
+
+let camera, renderer, controls;
+let mixer, currentAnimAction = null;
+let modelRoot = null; // 模型根节点（替代原catModel，兼容纯骨骼）
+let boneMarkers = []; // 骨骼标记（球+线）
+let skeletonGroup = new THREE.Group(); // 骨骼分组（确保层级在上）
+
+// ===================== 初始化场景 =====================
+function initScene() {
+  // 1. 相机配置
+  camera = new THREE.PerspectiveCamera(
+    45, 
+    window.innerWidth / window.innerHeight, 
+    0.01,
+    1000  
+  );
+  camera.position.set(CAMERA_POSITION.x, CAMERA_POSITION.y, CAMERA_POSITION.z);
+  camera.lookAt(CAMERA_LOOK_AT.x, CAMERA_LOOK_AT.y, CAMERA_LOOK_AT.z);
+
+  // 2. 渲染器配置（抗锯齿+阴影）
+  renderer = new THREE.WebGLRenderer({ 
+    antialias: true,
+    alpha: false 
+  });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  document.body.appendChild(renderer.domElement);
+
+  // 3. 交互控制器
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.05;
+  controls.enablePan = true;
+  controls.enableZoom = true;
+  controls.enableRotate = true;
+  controls.target.set(CONTROLS_TARGET.x, CONTROLS_TARGET.y, CONTROLS_TARGET.z);
+
+  // 4. 光照系统
+  const ambientLight = new THREE.AmbientLight(0xffffff, AMBIENT_LIGHT_INTENSITY);
+  scene.add(ambientLight);
+
+  const directionalLight = new THREE.DirectionalLight(0xffffff, DIRECTIONAL_LIGHT_INTENSITY);
+  directionalLight.position.set(
+    DIRECTIONAL_LIGHT_POSITION.x, 
+    DIRECTIONAL_LIGHT_POSITION.y, 
+    DIRECTIONAL_LIGHT_POSITION.z
+  );
+  directionalLight.castShadow = true;
+  directionalLight.shadow.mapSize.width = 2048;
+  directionalLight.shadow.mapSize.height = 2048;
+  directionalLight.shadow.camera.near = 0.5;
+  directionalLight.shadow.camera.far = 500;
+  scene.add(directionalLight);
+
+  // 5. 辅助工具
+  const gridHelper = new THREE.GridHelper(GRID_SIZE, GRID_SIZE, 0xcccccc, 0xcccccc);
+  gridHelper.receiveShadow = true;
+  scene.add(gridHelper);
+
+  const axesHelper = new THREE.AxesHelper(AXES_SIZE);
+  scene.add(axesHelper);
+
+  // 6. 骨骼分组添加到场景（确保层级在上）
+  scene.add(skeletonGroup);
+  // 骨骼分组重置缩放（关键：避免叠加缩放）
+  skeletonGroup.scale.set(1, 1, 1);
+}
+
+// ===================== 创建控制面板 =====================
+function createControlPanel() {
+  // 1. 主控制面板（右侧：开关+参数调节）
+  const controlPanel = document.createElement('div');
+  controlPanel.style.cssText = `
+    position: fixed;
+    top: 20px;
+    right: 20px;
+    padding: 20px;
+    background: rgba(255,255,255,0.95);
+    border-radius: 8px;
+    box-shadow: 0 2px 15px rgba(0,0,0,0.1);
+    z-index: 100;
+    width: 300px;
+    font-family: Arial, sans-serif;
+  `;
+
+  // 面板标题
+  const panelTitle = document.createElement('h3');
+  panelTitle.style.margin = '0 0 15px 0';
+  panelTitle.style.fontSize = '16px';
+  panelTitle.textContent = '显示控制与参数调节';
+  controlPanel.appendChild(panelTitle);
+
+  // 2. 显示开关组
+  const switchGroup = document.createElement('div');
+  switchGroup.style.marginBottom = '20px';
+  switchGroup.style.paddingBottom = '15px';
+  switchGroup.style.borderBottom = '1px solid #eee';
+
+  // Mesh显示开关（无Mesh时禁用）
+  const meshSwitch = createToggleSwitch(
+    '显示Mesh模型',
+    INIT_SHOW_MESH,
+    (checked) => {
+      SHOW_MESH = checked;
+      if (modelRoot && hasMesh) modelRoot.visible = checked;
+    }
+  );
+  // 保存开关元素，后续可动态禁用
+  meshSwitch.dataset.type = 'meshSwitch';
+  switchGroup.appendChild(meshSwitch);
+
+  // 骨骼显示开关
+  const skeletonSwitch = createToggleSwitch(
+    '显示骨骼标记',
+    INIT_SHOW_SKELETON,
+    (checked) => {
+      SHOW_SKELETON = checked;
+      skeletonGroup.visible = checked;
+    }
+  );
+  switchGroup.appendChild(skeletonSwitch);
+
+  controlPanel.appendChild(switchGroup);
+
+  // 3. 参数调节组
+  // 模型整体缩放（初始值关联配置）
+  const scaleSlider = createSliderGroup(
+    '模型整体大小',
+    INIT_SCALE_MULTIPLIER * 100, // 初始值：1×100=100
+    SCALE_SLIDER_RANGE.min,
+    SCALE_SLIDER_RANGE.max,
+    SCALE_SLIDER_RANGE.step,
+    (value) => {
+      SCALE_MULTIPLIER = value / 100;
+      updateModelScale();
+      updateBoneMarkersSize(); // 缩放同步更新骨骼尺寸
+    }
+  );
+  controlPanel.appendChild(scaleSlider);
+
+  // 骨骼球大小（初始值关联配置：INIT_SPHERE_MULTIPLIER ×100）
+  const sphereSlider = createSliderGroup(
+    '骨骼球大小',
+    INIT_SPHERE_MULTIPLIER * 100, // 初始值：1×100=100（和配置一致）
+    SPHERE_SLIDER_RANGE.min * 100, // 0.1×100=10
+    SPHERE_SLIDER_RANGE.max * 100, // 2×100=200
+    SPHERE_SLIDER_RANGE.step * 100, // 0.01×100=1
+    (value) => {
+      SPHERE_SIZE_MULTIPLIER = value / 100; // 转换为倍数（100=1倍）
+      updateBoneMarkersSize();
+    }
+  );
+  controlPanel.appendChild(sphereSlider);
+
+  // 连接线粗细（初始值关联配置：INIT_TUBE_MULTIPLIER ×100）
+  const tubeSlider = createSliderGroup(
+    '连接线粗细',
+    INIT_TUBE_MULTIPLIER * 100, // 初始值：1×100=100（和配置一致）
+    TUBE_SLIDER_RANGE.min * 100, // 0.1×100=10
+    TUBE_SLIDER_RANGE.max * 100, // 2×100=200
+    TUBE_SLIDER_RANGE.step * 100, // 0.01×100=1
+    (value) => {
+      TUBE_SIZE_MULTIPLIER = value / 100; // 转换为倍数（100=1倍）
+      updateBoneMarkersSize();
+    }
+  );
+  controlPanel.appendChild(tubeSlider);
+
+  // 4. 动画列表面板（左侧）
+  const animPanel = document.createElement('div');
+  animPanel.style.cssText = `
+    position: fixed;
+    top: 20px;
+    left: 20px;
+    padding: 15px;
+    background: rgba(255, 255, 255, 0.9);
+    border-radius: 8px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+    font-family: Arial, sans-serif;
+    z-index: 100;
+    max-width: 300px;
+  `;
+  animPanel.innerHTML = `
+    <h3 style="margin:0 0 10px 0; font-size:16px;">动画列表（按数字键切换）</h3>
+    <ul id="animationList" style="margin:0; padding-left:20px;">模型加载中...</ul>
+    <p style="margin:10px 0 0 0; font-size:14px; color:#666;">
+      鼠标：左键旋转 | 滚轮缩放 | 右键平移
+    </p>
+  `;
+
+  document.body.appendChild(controlPanel);
+  document.body.appendChild(animPanel);
+}
+
+// ===================== 辅助组件：开关按钮 =====================
+function createToggleSwitch(labelText, initialChecked, onChange) {
+  const container = document.createElement('div');
+  container.style.display = 'flex';
+  container.style.justifyContent = 'space-between';
+  container.style.alignItems = 'center';
+  container.style.marginBottom = '10px';
+  container.style.fontSize = '14px';
+
+  const label = document.createElement('span');
+  label.textContent = labelText;
+
+  const switchBtn = document.createElement('label');
+  switchBtn.style.display = 'inline-block';
+  switchBtn.style.width = '40px';
+  switchBtn.style.height = '20px';
+  switchBtn.style.position = 'relative';
+  switchBtn.style.cursor = 'pointer';
+
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = initialChecked;
+  input.style.opacity = '0';
+  input.style.width = '0';
+  input.style.height = '0';
+  
+  const slider = document.createElement('span');
+  slider.style.position = 'absolute';
+  slider.style.top = '0';
+  slider.style.left = '0';
+  slider.style.right = '0';
+  slider.style.bottom = '0';
+  slider.style.backgroundColor = initialChecked ? '#2196F3' : '#ccc';
+  slider.style.borderRadius = '20px';
+  slider.style.transition = '.4s';
+
+  const sliderDot = document.createElement('span');
+  sliderDot.style.position = 'absolute';
+  sliderDot.style.content = '';
+  sliderDot.style.height = '16px';
+  sliderDot.style.width = '16px';
+  sliderDot.style.left = initialChecked ? '22px' : '2px';
+  sliderDot.style.bottom = '2px';
+  sliderDot.style.backgroundColor = 'white';
+  sliderDot.style.borderRadius = '50%';
+  sliderDot.style.transition = '.4s';
+
+  switchBtn.appendChild(input);
+  switchBtn.appendChild(slider);
+  switchBtn.appendChild(sliderDot);
+
+  input.addEventListener('change', (e) => {
+    const checked = e.target.checked;
+    slider.style.backgroundColor = checked ? '#2196F3' : '#ccc';
+    sliderDot.style.left = checked ? '22px' : '2px';
+    onChange(checked);
+  });
+
+  // 保存input元素，方便后续禁用
+  container.inputElement = input;
+  container.sliderElement = slider;
+  container.labelElement = label;
+
+  container.appendChild(label);
+  container.appendChild(switchBtn);
+  return container;
+}
+
+// ===================== 辅助组件：滑块调节 =====================
+function createSliderGroup(labelText, initialValue, min, max, step, onChange) {
+  const group = document.createElement('div');
+  group.style.marginBottom = '15px';
+
+  const label = document.createElement('div');
+  label.style.display = 'flex';
+  label.style.justifyContent = 'space-between';
+  label.style.marginBottom = '5px';
+  label.style.fontSize = '14px';
+  
+  const labelName = document.createElement('span');
+  labelName.textContent = labelText;
+  
+  const valueDisplay = document.createElement('span');
+  // 显示值保留1位小数（如100.0），和滑块值一致
+  valueDisplay.textContent = initialValue.toFixed(1);
+  
+  label.appendChild(labelName);
+  label.appendChild(valueDisplay);
+
+  const slider = document.createElement('input');
+  slider.type = 'range';
+  slider.min = min;
+  slider.max = max;
+  slider.step = step;
+  slider.value = initialValue;
+  slider.style.width = '100%';
+  
+  slider.addEventListener('input', (e) => {
+    const value = parseFloat(e.target.value);
+    // 实时更新显示值，保留1位小数
+    valueDisplay.textContent = value.toFixed(1);
+    onChange(value);
+  });
+
+  group.appendChild(label);
+  group.appendChild(slider);
+  return group;
+}
+
+// ===================== 模型缩放更新（核心修复：仅缩放模型根节点） =====================
+function updateModelScale() {
+  if (modelRoot && BASE_SCALE) {
+    const finalScale = BASE_SCALE * SCALE_MULTIPLIER;
+    modelRoot.scale.set(finalScale, finalScale, finalScale);
+    // 关键：骨骼分组不再同步缩放，仅模型根节点缩放
+  }
+}
+
+// ===================== 骨骼标记更新（核心修复：基于模型缩放计算绝对尺寸） =====================
+function updateBoneMarkersSize() {
+  if (!BASE_SCALE || boneMarkers.length === 0) return;
+  
+  // 最终模型缩放（和Mesh保持一致）
+  const finalModelScale = BASE_SCALE * SCALE_MULTIPLIER;
+  // 骨骼标记基础尺寸 × 模型缩放 × 手动调节倍数
+  const finalSphereRadius = INIT_SPHERE_RADIUS * finalModelScale * SPHERE_SIZE_MULTIPLIER;
+  const finalTubeRadius = INIT_TUBE_RADIUS * finalModelScale * TUBE_SIZE_MULTIPLIER;
+  
+  boneMarkers.forEach((marker) => {
+    if (marker.userData.bone) {
+      // 更新球形标记
+      if (marker.isMesh && !marker.userData.parentBone) {
+        marker.geometry.dispose();
+        marker.geometry = new THREE.SphereGeometry(finalSphereRadius, 8, 8);
+      }
+      // 更新管道线
+      if (marker.isMesh && marker.userData.parentBone) {
+        const bone = marker.userData.bone;
+        const parentBone = marker.userData.parentBone;
+        const bonePos = bone.getWorldPosition(new THREE.Vector3());
+        const parentPos = parentBone.getWorldPosition(new THREE.Vector3());
+        
+        const curve = new THREE.LineCurve3(parentPos, bonePos);
+        marker.geometry.dispose();
+        marker.geometry = new THREE.TubeGeometry(
+          curve,
+          5,
+          finalTubeRadius,
+          8,
+          false
+        );
+      }
+    }
+  });
+}
+
+// ===================== 创建骨骼标记（核心修复：统一尺寸计算） =====================
+function createBoneMarkers(model) {
+  // 清空旧标记
+  boneMarkers.forEach(marker => skeletonGroup.remove(marker));
+  boneMarkers = [];
+
+  // 初始模型缩放
+  const finalModelScale = BASE_SCALE * SCALE_MULTIPLIER;
+  // 初始骨骼尺寸（和Mesh匹配）
+  const initialSphereRadius = INIT_SPHERE_RADIUS * finalModelScale * INIT_SPHERE_MULTIPLIER;
+  const initialTubeRadius = INIT_TUBE_RADIUS * finalModelScale * INIT_TUBE_MULTIPLIER;
+  
+  let hasBones = false;
+
+  model.traverse((node) => {
+    if (node.isBone) {
+      hasBones = true;
+      // 球形标记（绝对尺寸，不叠加缩放）
+      const sphereGeo = new THREE.SphereGeometry(initialSphereRadius, 8, 8);
+      const sphereMat = new THREE.MeshBasicMaterial({ 
+        color: 0xff0000,
+        transparent: true,
+        opacity: 0.9,
+        depthTest: false, // 确保骨骼在最上层
+        depthWrite: false
+      });
+      const boneSphere = new THREE.Mesh(sphereGeo, sphereMat);
+      boneSphere.userData.bone = node;
+      // 关键：骨骼标记自身缩放重置为1，仅靠几何尺寸匹配模型
+      boneSphere.scale.set(1, 1, 1);
+      skeletonGroup.add(boneSphere);
+      boneMarkers.push(boneSphere);
+
+      // 管道线
+      if (node.parent && node.parent.isBone) {
+        const curve = new THREE.LineCurve3(
+          new THREE.Vector3(), 
+          new THREE.Vector3()
+        );
+        const tubeGeo = new THREE.TubeGeometry(
+          curve,
+          5,
+          initialTubeRadius,
+          8,
+          false
+        );
+        const tubeMat = new THREE.MeshBasicMaterial({ 
+          color: 0xffff00,
+          transparent: true,
+          opacity: 0.9,
+          depthTest: false, // 确保骨骼在最上层
+          depthWrite: false
+        });
+        const boneLine = new THREE.Mesh(tubeGeo, tubeMat);
+        boneLine.userData.bone = node;
+        boneLine.userData.parentBone = node.parent;
+        boneLine.scale.set(1, 1, 1);
+        skeletonGroup.add(boneLine);
+        boneMarkers.push(boneLine);
+      }
+    }
+  });
+
+  if (!hasBones) {
+    console.warn('⚠️  模型中未检测到骨骼');
+    document.getElementById('animationList').innerHTML += '<br><span style="color:red;">⚠️ 模型无骨骼数据</span>';
+  }
+
+  // 初始显示状态
+  skeletonGroup.visible = SHOW_SKELETON;
+  // 骨骼分组位置和模型根节点保持一致
+  skeletonGroup.position.copy(model.position);
+  // 骨骼分组缩放始终为1（关键）
+  skeletonGroup.scale.set(1, 1, 1);
+}
+
+// ===================== 加载模型 =====================
+function loadModel() {
+  const loader = new GLTFLoader();
+  loader.load(
+    MODEL_PATH, // 使用顶部配置的模型路径
+    (gltf) => {
+      console.log('✅ 模型加载成功！', {
+        动画数量: gltf.animations.length,
+        模型节点数: gltf.scene.children.length
+      });
+
+      modelRoot = gltf.scene;
+      // 检测模型是否包含Mesh
+      hasMesh = false;
+      modelRoot.traverse((node) => {
+        if (node.isMesh) {
+          hasMesh = true;
+        }
+      });
+
+      // 处理基础缩放（兼容纯骨骼）
+      if (hasMesh) {
+        // 有Mesh时按原逻辑计算基础缩放
+        const modelBox = new THREE.Box3().setFromObject(modelRoot);
+        const modelSize = modelBox.getSize(new THREE.Vector3());
+        const maxSize = Math.max(modelSize.x, modelSize.y, modelSize.z);
+        BASE_SCALE = 3 / maxSize; // 基础缩放仅计算一次
+      } else {
+        // 纯骨骼模型使用默认基础缩放
+        BASE_SCALE = DEFAULT_BASE_SCALE;
+        console.log('ℹ️ 检测到纯骨骼模型，使用默认基础缩放');
+      }
+      
+      // 初始缩放 = 基础缩放 * 初始乘数
+      modelRoot.scale.set(BASE_SCALE * SCALE_MULTIPLIER, BASE_SCALE * SCALE_MULTIPLIER, BASE_SCALE * SCALE_MULTIPLIER);
+
+      // 有Mesh时配置阴影和可见性
+      if (hasMesh) {
+        modelRoot.castShadow = true;
+        modelRoot.receiveShadow = true;
+        modelRoot.visible = SHOW_MESH; // 初始显示状态
+      } else {
+        // 纯骨骼模型隐藏根节点（仅显示骨骼标记）
+        modelRoot.visible = false;
+        // 禁用Mesh开关
+        const meshSwitch = document.querySelector('[data-type="meshSwitch"]');
+        if (meshSwitch) {
+          meshSwitch.inputElement.disabled = true;
+          meshSwitch.sliderElement.style.backgroundColor = '#e0e0e0';
+          meshSwitch.labelElement.style.color = '#999';
+          meshSwitch.labelElement.textContent = '显示Mesh模型（无Mesh）';
+        }
+      }
+
+      scene.add(modelRoot);
+
+      // 强制显示骨骼（纯骨骼时）
+      if (!hasMesh) {
+        SHOW_SKELETON = true;
+        skeletonGroup.visible = true;
+      }
+
+      // 创建骨骼标记（无论是否有Mesh都执行）
+      createBoneMarkers(modelRoot);
+
+      // 更新动画列表
+      const animList = document.getElementById('animationList');
+      animList.innerHTML = '';
+      if (gltf.animations.length > 0) {
+        gltf.animations.forEach((anim, index) => {
+          const listItem = document.createElement('li');
+          listItem.style.margin = '5px 0';
+          listItem.style.fontSize = '14px';
+          const isActive = index === 0;
+          listItem.innerHTML = `
+            ${isActive ? '▶️ ' : ''}数字键 ${index + 1}：${anim.name || `动画${index + 1}`}
+            ${isActive ? '（当前播放）' : ''}
+          `;
+          animList.appendChild(listItem);
+        });
+
+        // 初始化动画
+        mixer = new THREE.AnimationMixer(modelRoot);
+        currentAnimAction = mixer.clipAction(gltf.animations[0]);
+        currentAnimAction.play();
+        initNumberKeySwitch(gltf.animations);
+      } else {
+        animList.innerHTML = '模型无动画数据';
+      }
+
+      // 控制台提示模型类型
+      console.log(`✅ 模型加载完成 - 包含Mesh: ${hasMesh}, 包含骨骼: ${boneMarkers.length > 0}`);
+    },
+    (xhr) => {
+      const progress = Math.round((xhr.loaded / xhr.total) * 100);
+      console.log(`📌 模型加载进度：${progress}%`);
+      document.getElementById('animationList').innerHTML = `模型加载中...(${progress}%)`;
+    },
+    (error) => {
+      console.error('❌ 模型加载失败：', error);
+      const animList = document.getElementById('animationList');
+      animList.innerHTML = `
+        加载失败，请检查：<br>
+        1. 模型路径是否正确（当前路径：${MODEL_PATH}）<br>
+        2. 文件是否为GLB格式<br>
+        3. 文件是否损坏
+      `;
+    }
+  );
+}
+
+// ===================== 数字键切换动画 =====================
+function initNumberKeySwitch(animations) {
+  window.addEventListener('keydown', (e) => {
+    if (e.keyCode >= 49 && e.keyCode <= 57) {
+      const animIndex = e.keyCode - 49;
+      if (animIndex < animations.length) {
+        if (currentAnimAction) currentAnimAction.stop();
+        currentAnimAction = mixer.clipAction(animations[animIndex]);
+        currentAnimAction.play();
+
+        const listItems = document.getElementById('animationList').querySelectorAll('li');
+        listItems.forEach((item, idx) => {
+          const animName = animations[idx].name || `动画${idx + 1}`;
+          item.innerHTML = idx === animIndex 
+            ? `▶️ 数字键 ${idx + 1}：${animName}（当前播放）`
+            : `数字键 ${idx + 1}：${animName}`;
+        });
+      } else {
+        console.warn(`⚠️  无对应动画！仅支持1-${animations.length}数字键`);
+      }
+    }
+  });
+}
+
+// ===================== 动画循环 =====================
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+
+  // 更新骨骼标记位置
+  boneMarkers.forEach((marker) => {
+    if (marker.userData.bone) {
+      // 球形标记位置（跟随骨骼世界位置）
+      if (marker.isMesh && !marker.userData.parentBone) {
+        marker.userData.bone.getWorldPosition(marker.position);
+      }
+      // 管道线位置（重新计算骨骼间连线）
+      if (marker.isMesh && marker.userData.parentBone) {
+        const bone = marker.userData.bone;
+        const parentBone = marker.userData.parentBone;
+        const bonePos = bone.getWorldPosition(new THREE.Vector3());
+        const parentPos = parentBone.getWorldPosition(new THREE.Vector3());
+        
+        // 使用当前计算的管道半径（和模型缩放匹配）
+        const finalModelScale = BASE_SCALE * SCALE_MULTIPLIER;
+        const finalTubeRadius = INIT_TUBE_RADIUS * finalModelScale * TUBE_SIZE_MULTIPLIER;
+        
+        const curve = new THREE.LineCurve3(parentPos, bonePos);
+        marker.geometry.dispose();
+        marker.geometry = new THREE.TubeGeometry(
+          curve,
+          5,
+          finalTubeRadius,
+          8,
+          false
+        );
+        
+        marker.position.set(0, 0, 0);
+        marker.quaternion.set(0, 0, 0, 1);
+        marker.scale.set(1, 1, 1);
+      }
+    }
+  });
+
+  if (mixer) mixer.update(0.01);
+  renderer.render(scene, camera);
+}
+
+// ===================== 窗口适配 =====================
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ===================== 初始化 =====================
+initScene();
+createControlPanel();
+loadModel();
+animate();

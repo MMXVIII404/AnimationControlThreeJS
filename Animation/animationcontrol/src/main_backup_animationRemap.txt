@@ -1,0 +1,1012 @@
+import * as THREE from "three";
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ===================== 【全局配置区】 =====================
+const CONFIG = {
+  // 1. 模型路径配置
+  models: {
+    skeletonWithAnim: '/models/Skeleton/Cat_Skeleton.glb',  // 带动画的通用骨骼
+    meshWithSkeleton: '/models/Mesh/Cat_Blue.glb',                    // 带mesh和骨骼的模型
+  },
+  
+  // 2. 显示状态初始配置
+  display: {
+    showMesh: true,      // 是否默认显示Mesh
+    showSkeleton: true,  // 是否默认显示骨骼
+  },
+  
+  // 3. 缩放与骨骼参数初始配置
+  scale: {
+    multiplier: 1,        // 初始模型缩放乘数
+    sphereRadius: 0.02,   // 骨骼球基础半径
+    tubeRadius: 0.005,    // 连接线基础粗细
+    sphereMultiplier: 1,  // 骨骼球初始调节倍数
+    tubeMultiplier: 1,    // 连接线初始调节倍数
+  },
+  
+  // 4. 滑块范围配置
+  slider: {
+    scale: { min: 50, max: 300, step: 5 },        // 模型缩放滑块
+    sphere: { min: 0.5, max: 2, step: 0.01 },     // 骨骼球滑块
+    tube: { min: 0.25, max: 2, step: 0.01 },      // 连接线滑块
+  },
+  
+  // 5. 场景基础配置
+  scene: {
+    backgroundColor: 0xf5f5f5,
+    gridSize: 10,
+    axesSize: 2,
+  },
+  
+  // 6. 相机配置
+  camera: {
+    position: { x: 0, y: 1, z: 5 },
+    lookAt: { x: 0, y: 0.5, z: 0 },
+    controlsTarget: { x: 0, y: 0.5, z: 0 },
+  },
+  
+  // 7. 光照配置
+  lighting: {
+    ambient: { intensity: 1.2 },
+    directional: {
+      position: { x: 5, y: 10, z: 7.5 },
+      intensity: 0.8,
+      shadow: {
+        mapSize: { width: 2048, height: 2048 },
+        camera: { near: 0.5, far: 500 }
+      }
+    }
+  }
+};
+
+// ===================== 【状态管理器】 =====================
+class AppState {
+  constructor() {
+    this.showMesh = CONFIG.display.showMesh;
+    this.showSkeleton = CONFIG.display.showSkeleton;
+    this.scaleMultiplier = CONFIG.scale.multiplier;
+    this.sphereSizeMultiplier = CONFIG.scale.sphereMultiplier;
+    this.tubeSizeMultiplier = CONFIG.scale.tubeMultiplier;
+    this.baseScale = 1;
+    this.hasMesh = false;
+    this.animations = [];
+    this.currentAnimIndex = 0;
+  }
+  
+  get finalModelScale() {
+    return this.baseScale * this.scaleMultiplier;
+  }
+  
+  get finalSphereRadius() {
+    return CONFIG.scale.sphereRadius * this.finalModelScale * this.sphereSizeMultiplier;
+  }
+  
+  get finalTubeRadius() {
+    return CONFIG.scale.tubeRadius * this.finalModelScale * this.tubeSizeMultiplier;
+  }
+}
+
+// ===================== 【UI组件】 =====================
+class UIComponent {
+  static createToggleSwitch(labelText, initialChecked, onChange) {
+    const container = document.createElement('div');
+    container.className = 'ui-toggle-container';
+    
+    const label = document.createElement('span');
+    label.textContent = labelText;
+    label.className = 'ui-toggle-label';
+    
+    const switchBtn = document.createElement('label');
+    switchBtn.className = 'ui-switch';
+    
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = initialChecked;
+    
+    // 修改：添加change事件监听器
+    input.addEventListener('change', function(e) {
+      const checked = e.target.checked;
+      onChange(checked);
+      
+      // 更新滑块颜色和圆点位置
+      const slider = this.parentElement.querySelector('.ui-slider');
+      const sliderDot = this.parentElement.querySelector('.ui-slider-dot');
+      
+      if (checked) {
+        slider.style.backgroundColor = '#2196F3';
+        sliderDot.style.left = '22px';
+      } else {
+        slider.style.backgroundColor = '#ccc';
+        sliderDot.style.left = '2px';
+      }
+    });
+    
+    const slider = document.createElement('span');
+    slider.className = 'ui-slider';
+    slider.style.backgroundColor = initialChecked ? '#2196F3' : '#ccc';
+    
+    const sliderDot = document.createElement('span');
+    sliderDot.className = 'ui-slider-dot';
+    sliderDot.style.left = initialChecked ? '22px' : '2px';
+    
+    switchBtn.appendChild(input);
+    switchBtn.appendChild(slider);
+    switchBtn.appendChild(sliderDot);
+    
+    // 保存引用
+    container.inputElement = input;
+    container.sliderElement = slider;
+    container.sliderDotElement = sliderDot;
+    container.labelElement = label;
+    
+    container.appendChild(label);
+    container.appendChild(switchBtn);
+    
+    return container;
+  }
+  
+  static createSliderGroup(labelText, initialValue, min, max, step, onChange) {
+    const group = document.createElement('div');
+    group.className = 'ui-slider-group';
+    
+    const label = document.createElement('div');
+    label.className = 'ui-slider-label';
+    
+    const labelName = document.createElement('span');
+    labelName.textContent = labelText;
+    
+    const valueDisplay = document.createElement('span');
+    valueDisplay.textContent = initialValue.toFixed(1);
+    
+    label.appendChild(labelName);
+    label.appendChild(valueDisplay);
+    
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.className = 'ui-slider-input';
+    slider.min = min;
+    slider.max = max;
+    slider.step = step;
+    slider.value = initialValue;
+    
+    slider.addEventListener('input', (e) => {
+      const value = parseFloat(e.target.value);
+      valueDisplay.textContent = value.toFixed(1);
+      onChange(value);
+    });
+    
+    group.appendChild(label);
+    group.appendChild(slider);
+    
+    return group;
+  }
+}
+
+// ===================== 【控制面板】 =====================
+class ControlPanel {
+  constructor(app) {
+    this.app = app;
+    this.meshSwitch = null;
+    this.skeletonSwitch = null; // 新增：保存骨骼开关的引用
+    this.init();
+  }
+  
+  init() {
+    this.createMainPanel();
+    this.createAnimationPanel();
+    this.applyStyles();
+  }
+  
+  createMainPanel() {
+    this.panel = document.createElement('div');
+    this.panel.className = 'control-panel';
+    this.panel.innerHTML = '<h3>显示控制与参数调节</h3>';
+    
+    // 显示开关组
+    const switchGroup = this.createSwitchGroup();
+    this.panel.appendChild(switchGroup);
+    
+    // 参数调节组
+    this.createSliders();
+    
+    document.body.appendChild(this.panel);
+  }
+  
+  createSwitchGroup() {
+    const switchGroup = document.createElement('div');
+    switchGroup.className = 'switch-group';
+    
+    // Mesh显示开关
+    this.meshSwitch = UIComponent.createToggleSwitch(
+      '显示Mesh模型',
+      CONFIG.display.showMesh,
+      (checked) => {
+        this.app.toggleMesh(checked);
+        // 开关状态已经在UIComponent中更新
+      }
+    );
+    this.meshSwitch.dataset.type = 'meshSwitch';
+    switchGroup.appendChild(this.meshSwitch);
+    
+    // 骨骼显示开关
+    this.skeletonSwitch = UIComponent.createToggleSwitch(
+      '显示骨骼标记',
+      CONFIG.display.showSkeleton,
+      (checked) => {
+        this.app.toggleSkeleton(checked);
+        // 开关状态已经在UIComponent中更新
+      }
+    );
+    switchGroup.appendChild(this.skeletonSwitch);
+    
+    return switchGroup;
+  }
+  
+  createSliders() {
+    // 模型整体缩放
+    const scaleSlider = UIComponent.createSliderGroup(
+      '模型整体大小',
+      CONFIG.scale.multiplier * 100,
+      CONFIG.slider.scale.min,
+      CONFIG.slider.scale.max,
+      CONFIG.slider.scale.step,
+      (value) => this.app.setScaleMultiplier(value / 100)
+    );
+    this.panel.appendChild(scaleSlider);
+    
+    // 骨骼球大小
+    const sphereSlider = UIComponent.createSliderGroup(
+      '骨骼球大小',
+      CONFIG.scale.sphereMultiplier * 100,
+      CONFIG.slider.sphere.min * 100,
+      CONFIG.slider.sphere.max * 100,
+      CONFIG.slider.sphere.step * 100,
+      (value) => this.app.setSphereMultiplier(value / 100)
+    );
+    this.panel.appendChild(sphereSlider);
+    
+    // 连接线粗细
+    const tubeSlider = UIComponent.createSliderGroup(
+      '连接线粗细',
+      CONFIG.scale.tubeMultiplier * 100,
+      CONFIG.slider.tube.min * 100,
+      CONFIG.slider.tube.max * 100,
+      CONFIG.slider.tube.step * 100,
+      (value) => this.app.setTubeMultiplier(value / 100)
+    );
+    this.panel.appendChild(tubeSlider);
+  }
+  
+  createAnimationPanel() {
+    const animPanel = document.createElement('div');
+    animPanel.className = 'animation-panel';
+    animPanel.innerHTML = `
+      <h3>动画列表（按数字键切换）</h3>
+      <ul id="animationList">模型加载中...</ul>
+      <p>鼠标：左键旋转 | 滚轮缩放 | 右键平移</p>
+    `;
+    document.body.appendChild(animPanel);
+  }
+  
+  applyStyles() {
+    const style = document.createElement('style');
+    style.textContent = `
+      .control-panel {
+        position: fixed;
+        top: 20px;
+        right: 20px;
+        padding: 20px;
+        background: rgba(255, 255, 255, 0.95);
+        border-radius: 8px;
+        box-shadow: 0 2px 15px rgba(0, 0, 0, 0.1);
+        z-index: 100;
+        width: 300px;
+        font-family: Arial, sans-serif;
+      }
+      
+      .control-panel h3 {
+        margin: 0 0 15px 0;
+        font-size: 16px;
+      }
+      
+      .switch-group {
+        margin-bottom: 20px;
+        padding-bottom: 15px;
+        border-bottom: 1px solid #eee;
+      }
+      
+      .ui-toggle-container {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 10px;
+        font-size: 14px;
+      }
+      
+      .ui-switch {
+        display: inline-block;
+        width: 40px;
+        height: 20px;
+        position: relative;
+        cursor: pointer;
+      }
+      
+      .ui-switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+      }
+      
+      .ui-slider {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        border-radius: 20px;
+        transition: .4s;
+      }
+      
+      .ui-slider-dot {
+        position: absolute;
+        height: 16px;
+        width: 16px;
+        bottom: 2px;
+        background-color: white;
+        border-radius: 50%;
+        transition: .4s;
+      }
+      
+      .ui-slider-group {
+        margin-bottom: 15px;
+      }
+      
+      .ui-slider-label {
+        display: flex;
+        justify-content: space-between;
+        margin-bottom: 5px;
+        font-size: 14px;
+      }
+      
+      .ui-slider-input {
+        width: 100%;
+      }
+      
+      .animation-panel {
+        position: fixed;
+        top: 20px;
+        left: 20px;
+        padding: 15px;
+        background: rgba(255, 255, 255, 0.9);
+        border-radius: 8px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+        font-family: Arial, sans-serif;
+        z-index: 100;
+        max-width: 300px;
+      }
+      
+      .animation-panel h3 {
+        margin: 0 0 10px 0;
+        font-size: 16px;
+      }
+      
+      .animation-panel ul {
+        margin: 0;
+        padding-left: 20px;
+      }
+      
+      .animation-panel p {
+        margin: 10px 0 0 0;
+        font-size: 14px;
+        color: #666;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+  
+  disableMeshSwitch() {
+    if (this.meshSwitch) {
+      this.meshSwitch.inputElement.disabled = true;
+      this.meshSwitch.sliderElement.style.backgroundColor = '#e0e0e0';
+      this.meshSwitch.labelElement.style.color = '#999';
+      this.meshSwitch.labelElement.textContent = '显示Mesh模型（无Mesh）';
+    }
+  }
+  
+  updateSwitchState() {
+    // 更新Mesh开关状态
+    if (this.meshSwitch) {
+      const isChecked = this.app.state.showMesh;
+      this.meshSwitch.inputElement.checked = isChecked;
+      this.meshSwitch.sliderElement.style.backgroundColor = isChecked ? '#2196F3' : '#ccc';
+      this.meshSwitch.sliderDotElement.style.left = isChecked ? '22px' : '2px';
+    }
+    
+    // 更新骨骼开关状态
+    if (this.skeletonSwitch) {
+      const isChecked = this.app.state.showSkeleton;
+      this.skeletonSwitch.inputElement.checked = isChecked;
+      this.skeletonSwitch.sliderElement.style.backgroundColor = isChecked ? '#2196F3' : '#ccc';
+      this.skeletonSwitch.sliderDotElement.style.left = isChecked ? '22px' : '2px';
+    }
+  }
+  
+  updateAnimationList(animations, currentIndex) {
+    const animList = document.getElementById('animationList');
+    animList.innerHTML = '';
+    
+    animations.forEach((anim, index) => {
+      const listItem = document.createElement('li');
+      listItem.style.margin = '5px 0';
+      listItem.style.fontSize = '14px';
+      
+      const isActive = index === currentIndex;
+      listItem.innerHTML = `
+        ${isActive ? '▶️ ' : ''}数字键 ${index + 1}：${anim.name || `动画${index + 1}`}
+        ${isActive ? '（当前播放）' : ''}
+      `;
+      animList.appendChild(listItem);
+    });
+  }
+}
+
+// ===================== 【骨骼管理器】 =====================
+class SkeletonManager {
+  constructor(app) {
+    this.app = app;
+    this.boneMarkers = [];
+    this.skeletonGroup = new THREE.Group();
+    
+    // 重置缩放
+    this.skeletonGroup.scale.set(1, 1, 1);
+    this.app.scene.add(this.skeletonGroup);
+  }
+  
+  createMarkers(model) {
+    this.clearMarkers();
+    
+    model.traverse((node) => {
+      if (node.isBone) {
+        this.createBoneSphere(node);
+        
+        if (node.parent && node.parent.isBone) {
+          this.createBoneTube(node, node.parent);
+        }
+      }
+    });
+    
+    this.updateVisibility();
+    this.syncWithModel(model);
+  }
+  
+  createBoneSphere(bone) {
+    const sphereGeo = new THREE.SphereGeometry(this.app.state.finalSphereRadius, 8, 8);
+    const sphereMat = new THREE.MeshBasicMaterial({
+      color: 0xff0000,
+      transparent: true,
+      opacity: 0.9,
+      depthTest: false,
+      depthWrite: false
+    });
+    
+    const boneSphere = new THREE.Mesh(sphereGeo, sphereMat);
+    boneSphere.userData.bone = bone;
+    boneSphere.scale.set(1, 1, 1);
+    
+    this.skeletonGroup.add(boneSphere);
+    this.boneMarkers.push(boneSphere);
+  }
+  
+  createBoneTube(bone, parentBone) {
+    const curve = new THREE.LineCurve3(
+      new THREE.Vector3(),
+      new THREE.Vector3()
+    );
+    
+    const tubeGeo = new THREE.TubeGeometry(
+      curve,
+      5,
+      this.app.state.finalTubeRadius,
+      8,
+      false
+    );
+    
+    const tubeMat = new THREE.MeshBasicMaterial({
+      color: 0xffff00,
+      transparent: true,
+      opacity: 0.9,
+      depthTest: false,
+      depthWrite: false
+    });
+    
+    const boneLine = new THREE.Mesh(tubeGeo, tubeMat);
+    boneLine.userData.bone = bone;
+    boneLine.userData.parentBone = parentBone;
+    boneLine.scale.set(1, 1, 1);
+    
+    this.skeletonGroup.add(boneLine);
+    this.boneMarkers.push(boneLine);
+  }
+  
+  updateMarkers() {
+    this.boneMarkers.forEach((marker) => {
+      if (!marker.userData.bone) return;
+      
+      if (marker.isMesh && !marker.userData.parentBone) {
+        // 更新球形标记位置
+        marker.userData.bone.getWorldPosition(marker.position);
+      } else if (marker.isMesh && marker.userData.parentBone) {
+        // 更新管道线
+        this.updateBoneTube(marker);
+      }
+    });
+  }
+  
+  updateBoneTube(marker) {
+    const bone = marker.userData.bone;
+    const parentBone = marker.userData.parentBone;
+    
+    const bonePos = bone.getWorldPosition(new THREE.Vector3());
+    const parentPos = parentBone.getWorldPosition(new THREE.Vector3());
+    
+    const curve = new THREE.LineCurve3(parentPos, bonePos);
+    
+    marker.geometry.dispose();
+    marker.geometry = new THREE.TubeGeometry(
+      curve,
+      5,
+      this.app.state.finalTubeRadius,
+      8,
+      false
+    );
+    
+    marker.position.set(0, 0, 0);
+    marker.quaternion.set(0, 0, 0, 1);
+    marker.scale.set(1, 1, 1);
+  }
+  
+  updateSizes() {
+    this.boneMarkers.forEach((marker) => {
+      if (!marker.userData.bone) return;
+      
+      if (marker.isMesh && !marker.userData.parentBone) {
+        // 更新球形标记大小
+        marker.geometry.dispose();
+        marker.geometry = new THREE.SphereGeometry(
+          this.app.state.finalSphereRadius,
+          8,
+          8
+        );
+      } else if (marker.isMesh && marker.userData.parentBone) {
+        // 更新管道线粗细
+        this.updateBoneTube(marker);
+      }
+    });
+  }
+  
+  clearMarkers() {
+    this.boneMarkers.forEach(marker => this.skeletonGroup.remove(marker));
+    this.boneMarkers = [];
+  }
+  
+  updateVisibility() {
+    this.skeletonGroup.visible = this.app.state.showSkeleton;
+    // 通知UI更新开关状态
+    this.app.ui.updateSwitchState();
+  }
+  
+  syncWithModel(model) {
+    this.skeletonGroup.position.copy(model.position);
+    this.skeletonGroup.scale.set(1, 1, 1);
+  }
+  
+  hasBones() {
+    return this.boneMarkers.length > 0;
+  }
+}
+
+// ===================== 【模型管理器 - 更新版】 =====================
+class ModelManager {
+  constructor(app) {
+    this.app = app;
+    this.meshModel = null;           // 带mesh的模型
+    this.animSkeletonModel = null;   // 带动画的骨骼模型
+    this.mixer = null;
+    this.currentAnimAction = null;
+    this.loader = new GLTFLoader();
+    this.loadedCount = 0;
+  }
+  
+  load() {
+    console.log('开始加载模型...');
+    this.loadedCount = 0;
+    
+    // 先加载带动画的骨骼模型
+    this.loader.load(
+      CONFIG.models.skeletonWithAnim,
+      (gltf) => this.onLoadAnimSkeleton(gltf),
+      (xhr) => this.onLoadProgress(xhr, '骨骼模型'),
+      (error) => this.onLoadError(error, CONFIG.models.skeletonWithAnim)
+    );
+    
+    // 然后加载带mesh的模型
+    this.loader.load(
+      CONFIG.models.meshWithSkeleton,
+      (gltf) => this.onLoadMeshModel(gltf),
+      (xhr) => this.onLoadProgress(xhr, 'Mesh模型'),
+      (error) => this.onLoadError(error, CONFIG.models.meshWithSkeleton)
+    );
+  }
+  
+  onLoadAnimSkeleton(gltf) {
+    console.log('✅ 带动画的骨骼模型加载成功！', {
+      动画数量: gltf.animations.length,
+      模型节点数: gltf.scene.children.length
+    });
+    
+    this.animSkeletonModel = gltf.scene;
+    this.animSkeletonModel.visible = false; // 不显示这个模型
+    
+    // 存储动画数据
+    this.animationClips = gltf.animations;
+    this.app.state.animations = gltf.animations;
+    
+    this.loadedCount++;
+    this.checkAllLoaded();
+  }
+  
+  onLoadMeshModel(gltf) {
+    console.log('✅ 带Mesh的模型加载成功！', {
+      模型节点数: gltf.scene.children.length
+    });
+    
+    this.meshModel = gltf.scene;
+    this.detectMesh();
+    this.calculateBaseScale();
+    this.applyInitialScale();
+    this.setupModel();
+    this.app.scene.add(this.meshModel);
+    
+    // 为mesh模型创建骨骼标记
+    this.app.skeletonManager.createMarkers(this.meshModel);
+    
+    this.loadedCount++;
+    this.checkAllLoaded();
+  }
+  
+  checkAllLoaded() {
+    if (this.loadedCount === 2) {
+      console.log('✅ 所有模型加载完成！');
+      
+      if (this.animationClips && this.animationClips.length > 0) {
+        this.setupAnimations();
+      } else {
+        console.warn('⚠️  骨骼模型中没有动画');
+        this.app.ui.updateAnimationList([], -1);
+      }
+    }
+  }
+  
+  detectMesh() {
+    this.app.state.hasMesh = false;
+    this.meshModel.traverse((node) => {
+      if (node.isMesh) {
+        this.app.state.hasMesh = true;
+      }
+    });
+  }
+  
+  calculateBaseScale() {
+    if (this.app.state.hasMesh) {
+      const modelBox = new THREE.Box3().setFromObject(this.meshModel);
+      const modelSize = modelBox.getSize(new THREE.Vector3());
+      const maxSize = Math.max(modelSize.x, modelSize.y, modelSize.z);
+      this.app.state.baseScale = 3 / maxSize;
+    } else {
+      this.app.state.baseScale = 1;
+      console.log('ℹ️ 检测到纯骨骼模型，使用默认基础缩放');
+    }
+  }
+  
+  applyInitialScale() {
+    const initialScale = this.app.state.finalModelScale;
+    this.meshModel.scale.set(initialScale, initialScale, initialScale);
+  }
+  
+  setupModel() {
+    if (this.app.state.hasMesh) {
+      this.meshModel.castShadow = true;
+      this.meshModel.receiveShadow = true;
+      this.meshModel.visible = this.app.state.showMesh;
+    } else {
+      this.meshModel.visible = false;
+      this.app.ui.disableMeshSwitch();
+    }
+  }
+  
+  setupAnimations() {
+    console.log('🎬 设置动画系统...');
+    
+    // 为mesh模型创建动画混合器
+    this.mixer = new THREE.AnimationMixer(this.meshModel);
+    
+    // 为每个动画剪辑创建重定向的动画动作
+    this.animationActions = [];
+    
+    this.animationClips.forEach((clip, index) => {
+      // 克隆动画剪辑以便修改
+      const newClip = clip.clone();
+      
+      // 创建动画动作
+      const action = this.mixer.clipAction(newClip);
+      this.animationActions.push(action);
+      
+      console.log(`动画 ${index + 1}: ${clip.name || '未命名动画'}`);
+    });
+    
+    // 播放第一个动画
+    this.playAnimation(0);
+    this.app.ui.updateAnimationList(this.animationClips, 0);
+    this.setupKeyboardControls();
+  }
+  
+  playAnimation(index) {
+    if (index < 0 || index >= this.animationActions.length) return;
+    
+    if (this.currentAnimAction) {
+      this.currentAnimAction.stop();
+    }
+    
+    this.currentAnimAction = this.animationActions[index];
+    this.currentAnimAction.play();
+    this.app.state.currentAnimIndex = index;
+    
+    this.app.ui.updateAnimationList(this.animationClips, index);
+  }
+  
+  setupKeyboardControls() {
+    window.addEventListener('keydown', (e) => {
+      if (e.keyCode >= 49 && e.keyCode <= 57) {
+        const animIndex = e.keyCode - 49;
+        if (animIndex < this.animationActions.length) {
+          this.playAnimation(animIndex);
+        } else {
+          console.warn(`⚠️  无对应动画！仅支持1-${this.animationActions.length}数字键`);
+        }
+      }
+    });
+  }
+  
+  onLoadProgress(xhr, modelName) {
+    const progress = Math.round((xhr.loaded / xhr.total) * 100);
+    console.log(`📌 ${modelName}加载进度：${progress}%`);
+  }
+  
+  onLoadError(error, modelPath) {
+    console.error(`❌ 模型加载失败：${modelPath}`, error);
+    const animList = document.getElementById('animationList');
+    animList.innerHTML = `
+      加载失败，请检查：<br>
+      1. 模型路径是否正确<br>
+      2. 文件是否为GLB格式<br>
+      3. 文件是否损坏<br>
+      当前路径：${modelPath}
+    `;
+  }
+  
+  updateScale() {
+    if (this.meshModel && this.app.state.baseScale) {
+      const finalScale = this.app.state.finalModelScale;
+      this.meshModel.scale.set(finalScale, finalScale, finalScale);
+    }
+  }
+  
+  updateAnimation(deltaTime) {
+    if (this.mixer) {
+      this.mixer.update(deltaTime);
+    }
+  }
+}
+
+// ===================== 【场景管理器】 =====================
+class SceneManager {
+  constructor() {
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(CONFIG.scene.backgroundColor);
+    
+    this.camera = null;
+    this.renderer = null;
+    this.controls = null;
+    
+    this.init();
+  }
+  
+  init() {
+    this.setupCamera();
+    this.setupRenderer();
+    this.setupControls();
+    this.setupLighting();
+    this.setupHelpers();
+    this.setupResizeHandler();
+  }
+  
+  setupCamera() {
+    this.camera = new THREE.PerspectiveCamera(
+      45,
+      window.innerWidth / window.innerHeight,
+      0.01,
+      1000
+    );
+    
+    this.camera.position.set(
+      CONFIG.camera.position.x,
+      CONFIG.camera.position.y,
+      CONFIG.camera.position.z
+    );
+    
+    this.camera.lookAt(
+      CONFIG.camera.lookAt.x,
+      CONFIG.camera.lookAt.y,
+      CONFIG.camera.lookAt.z
+    );
+  }
+  
+  setupRenderer() {
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: false
+    });
+    
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setPixelRatio(window.devicePixelRatio);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    
+    document.body.appendChild(this.renderer.domElement);
+  }
+  
+  setupControls() {
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.05;
+    this.controls.enablePan = true;
+    this.controls.enableZoom = true;
+    this.controls.enableRotate = true;
+    this.controls.target.set(
+      CONFIG.camera.controlsTarget.x,
+      CONFIG.camera.controlsTarget.y,
+      CONFIG.camera.controlsTarget.z
+    );
+  }
+  
+  setupLighting() {
+    // 环境光
+    const ambientLight = new THREE.AmbientLight(
+      0xffffff,
+      CONFIG.lighting.ambient.intensity
+    );
+    this.scene.add(ambientLight);
+    
+    // 方向光
+    const directionalLight = new THREE.DirectionalLight(
+      0xffffff,
+      CONFIG.lighting.directional.intensity
+    );
+    
+    directionalLight.position.set(
+      CONFIG.lighting.directional.position.x,
+      CONFIG.lighting.directional.position.y,
+      CONFIG.lighting.directional.position.z
+    );
+    
+    directionalLight.castShadow = true;
+    directionalLight.shadow.mapSize.width = CONFIG.lighting.directional.shadow.mapSize.width;
+    directionalLight.shadow.mapSize.height = CONFIG.lighting.directional.shadow.mapSize.height;
+    directionalLight.shadow.camera.near = CONFIG.lighting.directional.shadow.camera.near;
+    directionalLight.shadow.camera.far = CONFIG.lighting.directional.shadow.camera.far;
+    
+    this.scene.add(directionalLight);
+  }
+  
+  setupHelpers() {
+    // 网格辅助线
+    const gridHelper = new THREE.GridHelper(
+      CONFIG.scene.gridSize,
+      CONFIG.scene.gridSize,
+      0xcccccc,
+      0xcccccc
+    );
+    gridHelper.receiveShadow = true;
+    this.scene.add(gridHelper);
+    
+    // 坐标轴辅助线
+    const axesHelper = new THREE.AxesHelper(CONFIG.scene.axesSize);
+    this.scene.add(axesHelper);
+  }
+  
+  setupResizeHandler() {
+    window.addEventListener('resize', () => {
+      this.camera.aspect = window.innerWidth / window.innerHeight;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  }
+  
+  render() {
+    this.renderer.render(this.scene, this.camera);
+  }
+}
+
+// ===================== 【主应用】 =====================
+class ThreeJSApp {
+  constructor() {
+    this.state = new AppState();
+    this.sceneManager = new SceneManager();
+    this.modelManager = new ModelManager(this);
+    this.skeletonManager = new SkeletonManager(this);
+    this.ui = new ControlPanel(this);
+    
+    this.init();
+  }
+  
+  init() {
+    this.modelManager.load();
+    this.animate();
+  }
+  
+  animate() {
+    requestAnimationFrame(() => this.animate());
+    
+    // 更新控制器
+    this.sceneManager.controls.update();
+    
+    // 更新骨骼标记
+    this.skeletonManager.updateMarkers();
+    
+    // 更新动画
+    this.modelManager.updateAnimation(0.01);
+    
+    // 渲染场景
+    this.sceneManager.render();
+  }
+  
+  // 公开的方法供UI调用
+  toggleMesh(show) {
+    this.state.showMesh = show;
+    if (this.modelManager.meshModel && this.state.hasMesh) {
+      this.modelManager.meshModel.visible = show;
+    }
+    // 通知UI更新开关状态
+    this.ui.updateSwitchState();
+  }
+  
+  toggleSkeleton(show) {
+    this.state.showSkeleton = show;
+    this.skeletonManager.updateVisibility();
+  }
+  
+  setScaleMultiplier(multiplier) {
+    this.state.scaleMultiplier = multiplier;
+    this.modelManager.updateScale();
+    this.skeletonManager.updateSizes();
+  }
+  
+  setSphereMultiplier(multiplier) {
+    this.state.sphereSizeMultiplier = multiplier;
+    this.skeletonManager.updateSizes();
+  }
+  
+  setTubeMultiplier(multiplier) {
+    this.state.tubeSizeMultiplier = multiplier;
+    this.skeletonManager.updateSizes();
+  }
+  
+  // 便捷访问器
+  get scene() {
+    return this.sceneManager.scene;
+  }
+}
+
+// ===================== 【启动应用】 =====================
+const app = new ThreeJSApp();
